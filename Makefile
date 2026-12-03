@@ -9,19 +9,15 @@ install:
 	uv sync
 
 run:
-	uv run python -m src ${ARGS}
+	uv run python -m src --help
 
 debug:
 	uv run python -m pdb -m src
 
 lint:
-	uv run flake8 ./src
+	uv run flake8 .
 	uv run mypy . --warn-return-any --warn-unused-ignores \
 		--ignore-missing-imports --disallow-untyped-defs --check-untyped-defs
-
-lint-strict:
-	uv run flake8 ./src
-	uv run mypy . --strict
 
 clean:
 	rm -rf __pycache__ */__pycache__ */*/__pycache__

@@ -1,0 +1,19 @@
+[flake8]
+# Directories flake8 must never lint.
+#
+# NOTE: setting 'exclude' REPLACES flake8's built-in default list,
+# so the usual suspects (.git, __pycache__, ...) are repeated here.
+exclude =
+    .git,
+    .venv,
+    __pycache__,
+    .mypy_cache,
+    .pytest_cache,
+    .tox,
+    .nox,
+    .eggs,
+    *.egg,
+    *.egg-info,
+    build,
+    dist,
+    data
