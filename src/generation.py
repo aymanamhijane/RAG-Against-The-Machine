@@ -82,7 +82,7 @@ class AnswerGenerator:
             Any,
             AutoModelForCausalLM.from_pretrained(
                 model_name,
-                torch_dtype=torch.float32,
+                dtype=torch.float32,
             ),
         )
         self._model.to("cpu")  # campus machines have no GPU
