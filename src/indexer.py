@@ -3,7 +3,7 @@
 import os
 import pickle
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from tqdm import tqdm
@@ -15,6 +15,25 @@ from .models import Chunk, MinimalSource
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 SUPPORTED_EXTENSIONS = (".py", ".md", ".txt")
+
+
+def _tracked(texts: list[str], bar: tqdm) -> Iterator[str]:
+    """Yield every text and advance the progress bar once per text.
+
+    scikit-learn accepts any iterable of documents, so handing it
+    this generator makes the bar follow the real tokenization work
+    instead of a fake counter.
+
+    Args:
+        texts: The chunk texts to feed the vectorizer.
+        bar: The progress bar to advance.
+
+    Yields:
+        Each text, unchanged.
+    """
+    for text in texts:
+        yield text
+        bar.update(1)
 
 
 def build_indexer(
@@ -47,7 +66,7 @@ def build_indexer(
     chunks: list[Chunk] = []
     sources: list[MinimalSource] = []
 
-    for path in tqdm(paths, desc="Chunking files"):
+    for path in tqdm(paths, desc="Chunking", unit="file"):
         if path.lower().endswith(".py"):
             pieces = chunk_python_file(path, max_chunk_size)
         else:
@@ -83,32 +102,31 @@ def build_indexer(
         return
 
     texts = [chunk.text for chunk in chunks]
-    print(f"Collected {len(texts)} texts")
 
-    # ---- 3. Word index: whole words and 2-word phrases ----
-    # stop_words drops "the/is/and"; sublinear_tf stops a word
-    # repeated 100 times from scoring 100 times higher.
+    # ---- 3. Tokenize the chunks into two TF-IDF matrices ----
+    # Word index: whole words and 2-word phrases.
     word_vectorizer = TfidfVectorizer(
         stop_words="english",
         ngram_range=(1, 2),
         sublinear_tf=True,
     )
-    word_matrix = word_vectorizer.fit_transform(texts)
-    print(f"Matrix shape: {word_matrix.shape}")
-
-    # ---- 4. Character index: 3-5 character pieces ----
-    # Matches identifiers like vllm_engine even when that exact
-    # word never appears. min_df=2 drops one-off noise.
+    # Character index: 3-5 character pieces, for identifiers.
     char_vectorizer = TfidfVectorizer(
         analyzer="char_wb",
         ngram_range=(3, 5),
         min_df=2,
         sublinear_tf=True,
     )
-    char_matrix = char_vectorizer.fit_transform(texts)
-    print(f"Character matrix shape: {char_matrix.shape}")
 
-    # ---- 5. Save everything search will need ----
+    bar = tqdm(total=len(texts), desc="Tokenizing", unit="chunk")
+    word_matrix = word_vectorizer.fit_transform(_tracked(texts, bar))
+    # Same chunks, second pass, character analyser. Reset the bar
+    # so it counts this pass from zero rather than overshooting.
+    bar.reset()
+    char_matrix = char_vectorizer.fit_transform(_tracked(texts, bar))
+    bar.close()
+
+    # ---- 4. Save everything search will need ----
     data: dict[str, Any] = {
         "vectorizer": word_vectorizer,
         "matrix": word_matrix,
@@ -126,4 +144,8 @@ def build_indexer(
     except OSError as exc:
         print(f"ERROR: cannot write index to '{index_path}': {exc}")
         return
-    print(f"Ingestion complete! Index saved to {output}")
+
+    print(
+        f"Ingestion complete! Indexed {len(chunks)} chunks "
+        f"under {output.parent}/"
+    )
