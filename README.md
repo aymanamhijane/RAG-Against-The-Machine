@@ -58,30 +58,6 @@ That runs `flake8 .` and `mypy .` with the flags from the subject. Both pass. Th
 exclusions live in `.flake8` and `mypy.ini` rather than in the Makefile, so the
 commands stay exactly as the subject writes them.
 
-### Disk space (read this first)
-
-The default Linux `torch` wheel drags in the whole NVIDIA CUDA stack — about 3 GB
-of libraries this project never runs, because generation is pinned to CPU. On a
-campus machine that alone blows the home quota.
-
-Two things fix it. First, `pyproject.toml` pins torch to the PyTorch CPU index, so
-`uv sync` pulls ~1 GB instead of ~6 GB. Second, move the caches off your home
-directory:
-
-```bash
-./setup_caches.sh
-source ~/.zshrc
-```
-
-That script symlinks `~/.cache/uv` and `~/.cache/huggingface` into `/goinfre`.
-It's safe to re-run and it moves existing cache contents rather than deleting them.
-`/goinfre` is machine-local, so run it again whenever you switch machines. The
-Qwen weights are 1.5 GB and will download once per machine.
-
-If you skip this, the model download dies at 90-odd percent with a confusing error
-about `pytorch_model.bin`. The real cause is a disk-space warning printed just
-above it.
-
 ## Example usage
 
 Build the index:
