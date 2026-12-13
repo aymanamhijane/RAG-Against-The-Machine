@@ -4,94 +4,99 @@
 
 ## Description
 
-A Retrieval-Augmented Generation (RAG) system that answers questions about the
-**vLLM 0.10.1** codebase.
+This is a question-answering system for the vLLM 0.10.1 codebase. You ask it
+something like *"how does the block manager evict blocks?"* and it finds the
+relevant pieces of source code, then writes an answer based on what it found.
 
-A language model only knows what it was trained on. Instead of retraining it, this
-system lets it look up the right evidence at answer time. It runs in four stages:
+The problem it solves is that a language model only knows what it was trained on.
+vLLM 0.10.1 wasn't in Qwen's training data, so asking Qwen directly gets you
+plausible nonsense. Instead of retraining anything, I let the model look things up
+first. That's Retrieval-Augmented Generation, and it has four steps:
 
-1. **Indexing** — read the corpus, split it into chunks, build a searchable index.
-2. **Retrieval** — score every chunk against a question, return the top-k locations.
-3. **Augmentation** — load the text of those chunks into the model's context.
-4. **Generation** — a local `Qwen/Qwen3-0.6B` model writes an answer from that context.
+1. **Index** — read the corpus, cut it into chunks, build something searchable.
+2. **Retrieve** — score every chunk against the question, keep the best k.
+3. **Augment** — pull the text of those chunks into the model's prompt.
+4. **Generate** — Qwen3-0.6B reads the prompt and answers.
 
-Retrieval is **lexical (TF-IDF)**, not neural, so search runs in milliseconds on a
-CPU-only machine. Answers are grounded in real file locations that can be verified.
+Retrieval uses TF-IDF, not embeddings, so search runs in milliseconds on a CPU.
+Generation uses a local model, so nothing leaves the machine.
 
-The system is driven by a Python Fire CLI and validated with Pydantic models.
-
----
+The interesting part isn't the generation. It's finding the right two or three
+snippets out of fifteen thousand.
 
 ## Instructions
 
-### Requirements
-
-- Python **3.10+**
-- **[uv](https://docs.astral.sh/uv/)** — the only package manager used
-- Roughly **8 GB** of free disk space (PyTorch stack + model weights)
-- A CPU is sufficient; no GPU is required or used
-
-### Installation
+You need Python 3.10+, [uv](https://docs.astral.sh/uv/), and more disk space than
+your campus home directory probably has. See the disk section below before you
+start — I lost an afternoon to it.
 
 ```bash
 uv sync
 ```
 
-This installs everything from `uv.lock`, including `torch` and `transformers`.
-The first run downloads several gigabytes; subsequent runs are instant.
-
-### Expected data layout
-
-The corpus, datasets and weights are **not** committed to this repository. Place
-them as follows before running:
+Then put the data where the code expects it. None of this is in the repo:
 
 ```
 data/
-├── raw/vllm-0.10.1/          # the provided vLLM source tree
-├── processed/                # created by `index`
+├── raw/vllm-0.10.1/          # the vLLM source tree from the attachments
+├── processed/                # index.pkl goes here, created by `index`
 ├── datasets/
 │   ├── UnansweredQuestions/  # dataset_docs_public.json, dataset_code_public.json
-│   └── AnsweredQuestions/    # same names, with ground-truth sources
+│   └── AnsweredQuestions/    # same filenames, with the correct sources
 └── output/                   # created by search_dataset / answer_dataset
-    ├── search_results/<DatasetScope>/
-    └── search_results_and_answer/<DatasetScope>/
 ```
 
-Rename the provided grader to `moulinette` and make it executable:
+Rename the grader to `moulinette` and `chmod +x` it.
 
-```bash
-chmod +x moulinette
-```
-
-### Linting
+To check the code:
 
 ```bash
 make lint
 ```
 
-Runs `flake8 .` and `mypy .` with the flags required by the subject. Both pass with
-zero errors. Exclusions for the corpus and virtual environment live in `.flake8`
-and `mypy.ini`, so the commands themselves match the subject verbatim.
+That runs `flake8 .` and `mypy .` with the flags from the subject. Both pass. The
+exclusions live in `.flake8` and `mypy.ini` rather than in the Makefile, so the
+commands stay exactly as the subject writes them.
 
----
+### Disk space (read this first)
+
+The default Linux `torch` wheel drags in the whole NVIDIA CUDA stack — about 3 GB
+of libraries this project never runs, because generation is pinned to CPU. On a
+campus machine that alone blows the home quota.
+
+Two things fix it. First, `pyproject.toml` pins torch to the PyTorch CPU index, so
+`uv sync` pulls ~1 GB instead of ~6 GB. Second, move the caches off your home
+directory:
+
+```bash
+./setup_caches.sh
+source ~/.zshrc
+```
+
+That script symlinks `~/.cache/uv` and `~/.cache/huggingface` into `/goinfre`.
+It's safe to re-run and it moves existing cache contents rather than deleting them.
+`/goinfre` is machine-local, so run it again whenever you switch machines. The
+Qwen weights are 1.5 GB and will download once per machine.
+
+If you skip this, the model download dies at 90-odd percent with a confusing error
+about `pytorch_model.bin`. The real cause is a disk-space warning printed just
+above it.
 
 ## Example usage
 
-### 1. Build the index
+Build the index:
 
 ```bash
 uv run python -m src index --max_chunk_size 2000
 ```
 
 ```
-Chunking files: 100%|███████████████████| 1969/1969 [00:04<00:00, 421.04it/s]
-Collected 15738 texts
-Matrix shape: (15738, 491450)
-Character matrix shape: (15738, 323530)
-Ingestion complete! Index saved to data/processed/index.pkl
+Chunking:   100%|██████████| 1969/1969 [00:05<00:00, 357.88file/s]
+Tokenizing: 100%|██████████| 15737/15737 [00:16<00:00, 930.99chunk/s]
+Ingestion complete! Indexed 15737 chunks under data/processed/
 ```
 
-### 2. Search a single question
+Ask one question:
 
 ```bash
 uv run python -m src search "PagedAttention block manager" --k 5
@@ -104,9 +109,8 @@ data/raw/vllm-0.10.1/vllm/attention/backends/rocm_flash_attn.py [1249:1995]
 ...
 ```
 
-### 3. Search a whole dataset
-
-Always scope `--save_directory` by dataset: the public datasets share file names.
+Run a whole dataset. Scope the output directory by dataset — the public datasets
+share filenames, so dumping everything in one folder overwrites your earlier runs:
 
 ```bash
 uv run python -m src search_dataset \
@@ -115,7 +119,7 @@ uv run python -m src search_dataset \
   --save_directory data/output/search_results/UnansweredQuestions
 ```
 
-### 4. Score with the official grader
+Score it with the official grader:
 
 ```bash
 ./moulinette evaluate_student_search_results \
@@ -124,7 +128,7 @@ uv run python -m src search_dataset \
   --k 10 --max_context_length 2000
 ```
 
-### 5. Check recall with the built-in evaluator
+Or with my own implementation of the same metric:
 
 ```bash
 uv run python -m src evaluate \
@@ -133,83 +137,80 @@ uv run python -m src evaluate \
   --k 10
 ```
 
-### 6. Answer one question
+Generate answers:
 
 ```bash
 uv run python -m src answer "How to configure the OpenAI server?" --k 5
-```
 
-### 7. Answer a whole dataset
-
-```bash
 uv run python -m src answer_dataset \
   --student_search_results_path data/output/search_results/UnansweredQuestions/dataset_docs_public.json \
   --save_directory data/output/search_results_and_answer/UnansweredQuestions
 ```
 
-> Generation runs on CPU and takes roughly **20 seconds per question**. Expect
-> around 35 minutes for a 100-question dataset.
+The single-question command takes about 20 seconds. The batch takes about 36
+minutes for 100 questions, so don't start it five minutes before your defense.
 
-Every input and output path is a CLI argument. Nothing is hard-coded.
-
----
+Every path is a CLI argument. Nothing is hard-coded.
 
 ## System architecture
 
+Seven files in `src/`, each with one job:
+
+- `__main__.py` — the Fire CLI. A dictionary maps command names to functions.
+- `models.py` — the Pydantic models, plus a frozen `Chunk` dataclass.
+- `chunking.py` — cuts files into pieces of at most `max_chunk_size`.
+- `indexer.py` — builds the two TF-IDF matrices and saves them.
+- `search.py` — loads the index, scores, ranks, batches datasets, computes recall.
+- `generation.py` — assembles the prompt and talks to Qwen.
+- `__init__.py` — empty, needed for `python -m src`.
+
+The data flows one way:
+
 ```
 data/raw/vllm-0.10.1/
-        │
-        │  chunking.py    two strategies: Python (AST) / Markdown-text
-        ▼
-    Chunk objects       file_path, first, last, text
-        │
-        │  indexer.py     TF-IDF: word matrix + character matrix
-        ▼
+      │  chunking.py
+      ▼
+  Chunk objects          (file_path, first, last, text)
+      │  indexer.py
+      ▼
 data/processed/index.pkl
-        │
-        │  search.py      score every chunk, rank, take top-k
-        ▼
-  list[MinimalSource]   file_path + character range
-        │
-        │  generation.py  build context, ask Qwen3-0.6B
-        ▼
-   answer JSON          StudentSearchResultsAndAnswer
+      │  search.py
+      ▼
+ list[MinimalSource]     (file_path + character range)
+      │  generation.py
+      ▼
+   answer JSON
 ```
 
-| Module | Responsibility |
-|---|---|
-| `src/__main__.py` | Fire CLI. Maps command names to functions. |
-| `src/models.py` | Pydantic models and the frozen `Chunk` dataclass. |
-| `src/chunking.py` | Splits files into chunks of at most `max_chunk_size`. |
-| `src/indexer.py` | Builds both TF-IDF matrices and persists the index. |
-| `src/search.py` | Index loading, scoring, dataset batching, recall evaluation. |
-| `src/generation.py` | Context assembly and the Qwen model wrapper. |
+Every stage hands the next one a Pydantic model, so a malformed dataset gets
+rejected with a readable message instead of exploding three functions later.
+`Chunk` is a frozen dataclass — once built, nothing can quietly edit its text or
+offsets.
 
-**Data contracts.** Every stage exchanges Pydantic models, so a malformed dataset
-or result file is rejected with a clear message rather than a crash. `Chunk` is a
-`@dataclass(frozen=True)`: once created, its text and offsets cannot be mutated.
-
-**Index contents.** A single pickle holds the two fitted vectorizers, the two
-sparse matrices, the full chunk text, and the parallel list of source locations.
-Row `i` of each matrix corresponds to `sources[i]`; both lists are appended in the
-same loop to guarantee alignment.
-
----
+The index is one pickle containing both fitted vectorizers, both sparse matrices,
+the full chunk text, and a parallel list of source locations. Row `i` of each
+matrix belongs to `sources[i]`. Both lists are appended inside the same loop, which
+is the only reason that stays true.
 
 ## Chunking strategy
 
-The subject requires two distinct strategies, because code and prose do not break
-apart the same way.
+The subject asks for two strategies, and the reason is obvious once you try one.
+Cutting a Python file every 2000 characters gives you fragments like:
 
-### Python files — AST boundaries
+```python
+def calculate_total(
+    items
+```
 
-Cutting a `.py` file every N characters would slice functions in half, leaving
-fragments the model cannot interpret. Instead the file is parsed with Python's
-built-in `ast` module, and cuts are made at the boundaries of top-level
-`FunctionDef`, `AsyncFunctionDef` and `ClassDef` nodes.
+...and the rest in the next chunk. Useless to the model.
 
-`ast` reports **line numbers**, but the grader compares **character indexes**. A
-prefix-sum table converts one to the other:
+**Python files** get parsed with the built-in `ast` module. I walk the top-level
+nodes and cut at the boundaries of `FunctionDef`, `AsyncFunctionDef` and
+`ClassDef`. If a file won't parse, it falls back to fixed-size cutting. If it parses
+but has no definitions at all — a plain script — the whole file gets split by size.
+
+The annoying bit is that `ast` gives you line numbers and the grader wants
+character indexes. So I build a prefix-sum table:
 
 ```python
 line_start = [0]
@@ -217,349 +218,300 @@ for line in content.splitlines(keepends=True):
     line_start.append(line_start[-1] + len(line))
 ```
 
-If a file fails to parse (`SyntaxError`), it falls back to fixed-size splitting.
-If it parses but contains no definitions — a plain script — the whole file is
-split by size.
+`line_start[n]` is now the character offset of line `n+1`.
 
-### Markdown and text files — heading boundaries
+**Markdown and text files** share one strategy, as the subject specifies. I scan
+line by line and start a new section at each `#` heading, but only once the current
+section has at least 100 characters. Without that threshold, a run of consecutive
+headings produces a pile of tiny chunks. Plain `.txt` has no headings, so the scan
+never fires and the whole file becomes one section that gets split by size — which
+is the right answer for text with no structure.
 
-`.md` and `.txt` share one strategy. The file is scanned line by line and a new
-section begins at each `#` heading, provided the current section already holds at
-least 100 characters. That threshold prevents runs of consecutive headings from
-producing tiny, useless chunks.
-
-Plain `.txt` has no headings, so the scanner never fires and the whole file
-becomes a single section, which is then split by size. This is the correct
-behaviour: unstructured text has no boundaries to respect.
-
-### Size limit and offset translation
-
-Any section longer than `max_chunk_size` (default **2000**) is split further.
-Because that second split counts from zero within the section, a helper adds the
-section's starting offset back:
+Anything still over `max_chunk_size` gets split again. That second split counts
+from zero within the section, so a helper adds the section's starting offset back:
 
 ```python
 first = piece.first + offset
 last  = piece.last + offset
 ```
 
-Without this translation, chunks would point at the wrong region of the file and
-recall would collapse. **No chunk ever exceeds `max_chunk_size`** — verified
-against the produced output (maximum observed span: exactly 2000).
+Miss this and every chunk points at the wrong part of the file. I checked it
+directly: for all 15737 chunks, `file_content[first:last]` reproduces `chunk.text`
+exactly. Zero mismatches.
 
-### No overlap
-
-Consecutive chunks do not overlap. This was a deliberate trade-off, discussed
-under *Design decisions*.
-
----
+**No overlap.** Consecutive chunks don't share text. That was a choice, not an
+oversight — see Design decisions.
 
 ## Retrieval method
 
-### TF-IDF
+TF-IDF turns each chunk into a row of numbers. Each column is a term. The weight
+is term frequency times inverse document frequency:
 
-Each chunk becomes a row of numbers; each column is a term. The weight is
-**term frequency × inverse document frequency**:
+- **TF** rewards a term appearing often in *this* chunk. With `sublinear_tf=True`
+  the count becomes `1 + log(tf)`, so saying "memory" 100 times doesn't score 100
+  times higher than saying it once.
+- **IDF** punishes terms that appear everywhere. "the" is worth nothing.
+  "PagedAttention" is worth a lot.
 
-- **TF** — how often the term appears in this chunk. With `sublinear_tf=True` the
-  count is dampened to `1 + log(tf)`, so a word repeated 100 times does not score
-  100 times higher.
-- **IDF** — how rare the term is across the corpus. `the`, `is`, `and` carry almost
-  no weight; `PagedAttention` carries a lot.
+The subject warns that questions and code rarely share words, and that turned out
+to be the whole problem. So I built two indexes over the same chunks:
 
-### Two indexes
-
-Questions and code rarely use the same words. A question may paraphrase an idea,
-or quote an identifier verbatim. One index cannot serve both well, so two are
-built over the same chunks:
-
-| Index | Analyser | N-grams | Purpose |
+| Index | Analyser | N-grams | What it catches |
 |---|---|---|---|
-| Word | word, English stopwords | 1–2 | prose and phrases (`memory pool`) |
-| Character | `char_wb` | 3–5 | identifiers and substrings (`vll`, `llm`) |
+| Word | word, English stopwords | 1–2 | prose and phrases like `memory pool` |
+| Character | `char_wb` | 3–5 | identifier fragments like `vll`, `llm` |
 
-The character index matches `vllm_engine` even when the code writes `vllm` and
-`engine` separately — the word index would score that zero. `min_df=2` discards
-character patterns appearing in only one chunk, which are mostly noise.
+The character index is the one that earns the code score. If a question asks about
+`vllm_engine` and the code writes `vllm` and `engine` separately, the word index
+scores zero. The character index still matches. `min_df=2` throws away patterns
+that appear in only one chunk, which are mostly noise.
 
-Resulting shapes on the full corpus: **15 738 × 491 450** (word) and
-**15 738 × 323 530** (character), both sparse.
-
-### Scoring and ranking
+Scoring is a dot product:
 
 ```python
-query_vector = vectorizer.transform([query])       # same frozen columns
-word_scores  = matrix.dot(query_vector.T)          # multiply, then add
+query_vector = vectorizer.transform([query])
+word_scores  = matrix.dot(query_vector.T)
 ```
 
-The dot product multiplies matching columns and sums them, so a chunk scores for
-the terms it *shares* with the question. The query uses `transform`, never
-`fit_transform`: the column order was fixed at index time and must not change.
+Multiply matching columns, add them up. A chunk scores for the terms it *shares*
+with the question. Note `transform`, not `fit_transform` — the column order was
+frozen at index time and must not shift, or the question's row stops lining up with
+the chunks' rows.
 
-The two score families live on different scales, so the character scores are
-rescaled to the word scores' maximum before blending:
+The two score families are on unrelated scales, so I rescale the character scores
+to the word scores' maximum before mixing:
 
 ```python
 char_scores *= word_scores.max() / char_scores.max()
 scores = 0.75 * word_scores + 0.25 * char_scores
 ```
 
-Words lead; character evidence has a smaller say. Finally:
+Words lead, characters get a smaller say. Then:
 
 ```python
 top = np.argsort(scores)[::-1][:k]
 return [sources[i] for i in top]
 ```
 
-`argsort` returns **positions**, not scores — which is what allows a lookup into
-the source list.
+`argsort` returns *positions*, not scores. That's what lets me look up the file
+paths afterwards.
 
-### Recall measurement
-
-The built-in `evaluate` command reproduces the grader's rule: a correct source
-counts as found when a retrieved span is in the **same file** and reaches an
-**IoU of at least 0.05**.
-
-```
-IoU = shared characters / total span covered
-```
-
-Its output matches the moulinette exactly on both datasets.
-
----
+My `evaluate` command reproduces the grader's rule: a correct source counts as
+found if a retrieved span is in the same file and reaches an IoU of 0.05, where
+IoU is shared characters divided by the total span covered. Its numbers match the
+moulinette's.
 
 ## Performance analysis
 
-All figures measured on a CPU-only campus machine with `--max_chunk_size 2000`
-and `--k 10`.
-
-### Recall
+Measured on a CPU-only campus machine, `--max_chunk_size 2000`, `--k 10`.
 
 | Dataset | Questions | Recall@1 | Recall@3 | Recall@5 | Recall@10 |
 |---|---|---|---|---|---|
-| docs | 100 | 0.500 | 0.790 | **0.870** | 0.910 |
+| docs | 100 | 0.500 | 0.780 | **0.870** | 0.910 |
 | code | 99 | 0.263 | 0.424 | **0.545** | 0.606 |
 
-| Threshold | Required | Achieved | Margin |
-|---|---|---|---|
-| docs recall@5 | ≥ 0.80 | 0.870 | +0.070 |
-| code recall@5 | ≥ 0.50 | 0.545 | +0.045 |
-
-### Speed
+Both thresholds are met: docs needs 0.80, code needs 0.50.
 
 | Operation | Limit | Measured |
 |---|---|---|
-| Indexing the full corpus | ≤ 5 min | **~4 s** |
-| Retrieval, 100 docs questions | — | ~3 s |
-| Retrieval, 99 code questions | — | ~4 s |
-| Retrieval, 200 questions | ≤ 90 s | **~7 s** |
-| Answer generation, 100 questions | no limit | ~36 min |
+| Indexing the corpus | 5 min | ~21 s |
+| Retrieval, 100 questions | — | ~6 s |
+| Retrieval, 200 questions | 90 s | ~12 s |
+| Answer generation, 100 questions | none | ~36 min |
 
-Retrieval is roughly **13× faster** than the throughput budget. Two choices make
-this possible: sparse matrix arithmetic instead of text scanning, and loading the
-index **once per command** rather than once per question.
+Timings vary a lot between campus machines — the same index build took 4 seconds
+on one and 21 on another. Both are far inside the budget, so I stopped worrying
+about it.
 
-### Why code scores lower than docs
+**Why code scores 32 points lower than docs.** This is the part I find most
+interesting. Documentation is written in the same vocabulary as the questions.
+A question about "configuring the OpenAI server" shares real words with a page
+titled *OpenAI Compatible Server*. Code doesn't. The question says *"how does the
+block manager evict blocks"* and the source says `def _evict_locked_blocks(self)`.
+There's genuinely less lexical overlap, and the character index only partly closes
+the gap.
 
-The 32-point gap between docs and code recall is the most interesting result.
+The code margin is also thinner: +0.045 versus +0.070 for docs. That's the fragile
+number in this project, and it's the honest limit of a purely lexical approach.
+Semantic embeddings would be the real fix.
 
-Documentation is written in the same vocabulary as the questions: a question
-about "configuring the OpenAI server" shares real words with a page titled
-*OpenAI Compatible Server*. Code does not. A question asks *"how does the block
-manager evict blocks"* while the source says `def _evict_locked_blocks(self)`.
-Lexical overlap is genuinely weaker, and the character index only partly closes
-that gap.
-
-The code margin (+0.045) is also thinner than the docs margin. This is the
-system's most fragile number, and the honest limitation of a purely lexical
-approach. Semantic embeddings — bonus 1 — is the natural next step.
-
-### Effect of chunk size
-
-All reported scores use the default **2000 characters**, the maximum the grader
-accepts. Smaller chunks are legal and can be measured with:
+**Chunk size.** Everything above uses 2000, the maximum the grader accepts.
+Smaller chunks are legal; to measure the effect:
 
 ```bash
 uv run python -m src index --max_chunk_size 1000
-uv run python -m src search_dataset --dataset_path <dataset> --k 10 \
-  --save_directory data/output/search_results/UnansweredQuestions
-./moulinette evaluate_student_search_results <results> <ground_truth> \
-  --k 10 --max_context_length 2000
+# then re-run search_dataset and the moulinette
 ```
 
-The trade-off is precision against coverage: smaller chunks localise evidence
-more sharply, but a reference span may straddle two chunks, and more chunks means
-a larger index.
+The trade-off is precision against coverage. Smaller chunks localise evidence more
+sharply, but a reference span can straddle two chunks, and you end up with more
+chunks to search.
 
-### Answer quality
-
-Answers are grounded in the retrieved text and generally on point, for example:
+**Answer quality.** Answers are grounded in what was retrieved and usually on
+point:
 
 > **Q:** What HTTP endpoint is used to dynamically load a LoRA adapter in vLLM?
 > **A:** The HTTP endpoint used to dynamically load a LoRA adapter in vLLM is
 > `/v1/load_lora_adapter`.
 
-The mandatory `Qwen/Qwen3-0.6B` model has real reasoning limits. Some answers are
-terse to the point of being unhelpful — one question about an evaluation command
-returned only `lm_eval`. Where retrieval lands on the right file, the model
-usually extracts the right fact; where retrieval is weak, the answer inherits that
-weakness. This is consistent with the subject's note that grading prioritises
-retrieval quality and grounding over final phrasing.
-
----
+But Qwen3-0.6B is small and it shows. One question about an evaluation command got
+the answer `lm_eval` and nothing else. When retrieval lands on the right file the
+model usually extracts the right fact; when retrieval is weak, the answer inherits
+that weakness. Which is the point of the exercise, really.
 
 ## Design decisions
 
-**TF-IDF rather than BM25.** Both are permitted. TF-IDF is available in
-scikit-learn as a sparse, battle-tested implementation, which keeps the code small
-and the indexing step well inside the time budget. BM25's saturation tuning would
-add parameters without a clear gain at this corpus size.
+**TF-IDF instead of BM25.** Both are allowed. scikit-learn's TF-IDF is sparse,
+fast and already written, which kept my code small and the index build well inside
+the time limit. BM25's saturation tuning adds knobs I'd have had to justify without
+a clear win at this corpus size.
 
-**Two indexes instead of one.** The subject warns that questions and code share
-few words. A word index alone misses identifier fragments; a character index alone
-is noisy on prose. Blending them covers both cases, and the character index is the
-main reason code recall clears its threshold at all.
+**Two indexes rather than one.** A word index alone misses identifier fragments.
+A character index alone is noisy on prose. Blending them covers both, and the
+character half is the main reason code recall clears its bar at all.
 
-**75/25 weighting.** Words are the stronger signal, so they lead. The character
-index acts as a tie-breaker and a safety net for identifiers. Rescaling before
-blending is essential — without it the two families are on unrelated scales and
-the weights would be meaningless.
+**75/25.** Words are the stronger signal so they lead; characters act as a
+tie-breaker and a safety net. Rescaling before blending matters more than the exact
+weights — without it the two families aren't comparable and the numbers are
+meaningless.
 
-**No chunk overlap.** Overlap increases the chunk count, the index size and the
-search cost, and it complicates offset arithmetic. Because the AST and heading
-splitters already cut at natural boundaries, the risk of severing a critical
-identifier is low. Measured recall without overlap comfortably exceeds both
-thresholds, so simplicity and maintainability were preferred.
+**No chunk overlap.** I dropped it deliberately. Overlap means more chunks, a
+bigger index, slower search, and messier offset arithmetic. Since the AST and
+heading splitters already cut at natural boundaries, the risk of severing an
+identifier is low. Recall without overlap comfortably clears both thresholds, so I
+took the simpler code. If a reviewer disagrees, that's a fair argument — but it's a
+trade-off I measured rather than a default I accepted.
 
-**Pickle for persistence.** The fitted vectorizers and sparse matrices are Python
-objects. `pickle` stores them directly, so search restores a ready-to-query index
-with no recomputation. This is what turns a 4-second build into millisecond
-queries.
+**Pickle for the index.** The fitted vectorizers and sparse matrices are Python
+objects. Pickle stores them as-is, so search restores a ready-to-query index with
+no recomputation. That's what turns a 21-second build into millisecond queries.
 
-**Load the index once per command.** The first implementation re-read the pickle
-for every question. Hoisting the load out of the loop removed the dominant cost
-in batch search.
+**Load the index once per command.** My first version re-read the pickle for every
+question. Hoisting that out of the loop was the single biggest speedup in batch
+search.
 
 **Relative paths, always.** The grader compares `file_path` verbatim. Absolute
-paths would embed the author's home directory and never match, so every path is
-stored relative to the project root with forward slashes.
+paths would embed my home directory and never match anything.
 
-**Lazy `torch` import.** `torch` and `transformers` are imported inside
-`AnswerGenerator.__init__`, not at module scope. `index`, `search` and `evaluate`
-therefore never pay that import cost — or require the deep-learning stack at all.
+**Import torch lazily.** `torch` and `transformers` are imported inside
+`AnswerGenerator.__init__`, not at module scope. So `index`, `search` and
+`evaluate` never pay that import cost, and don't need the deep-learning stack
+installed at all.
+
+**CPU-only torch.** Covered above. It's a real engineering decision, not a
+workaround: the code calls `.to("cpu")` anyway, so the CUDA libraries were dead
+weight.
 
 **Deterministic decoding.** `do_sample=False` makes answers reproducible, which
-matters when a reviewer re-runs the same command. `enable_thinking=False` suppresses
-Qwen3's chain-of-thought preamble so the output is the answer itself.
+matters when someone re-runs your command. `enable_thinking=False` stops Qwen3
+emitting a long chain of thought before the actual answer.
 
-**Rank-ordered context.** Retrieved chunks are placed in the prompt best-first, so
-the strongest evidence appears earliest and survives the 4096-token truncation.
+**Rank-ordered context.** Chunks go into the prompt best-first, so the strongest
+evidence survives the 4096-token truncation.
 
-**Scope.** No bonus features are implemented. The effort went into a correct,
-robust mandatory pipeline that stays explainable.
-
----
+**No bonuses.** I looked at all five and decided the mandatory part being solid and
+explainable was worth more to me than an extra feature I'd struggle to defend.
+Caching is the one I'd add next — it's a dictionary and it can't change recall.
 
 ## Challenges faced
 
-**Character offsets versus line numbers.** `ast` gives line numbers; the grader
-wants character ranges. The first instinct — count characters per line on the fly
-— is both slow and easy to get wrong. A prefix-sum table solved it. The subtler bug
-was that splitting an already-extracted section restarts counting at zero, so
-offsets must be shifted back to whole-file coordinates. This was verified
-directly: for every chunk, `file_content[first:last]` reproduces `chunk.text`
-exactly, with zero mismatches across the corpus.
+**Line numbers versus character offsets.** `ast` reports lines, the grader wants
+characters. The prefix-sum table fixed the conversion. The subtler bug was that
+splitting an already-extracted section restarts counting at zero, so offsets have
+to be shifted back to whole-file coordinates. I verified this by asserting that
+every chunk's text matches `file_content[first:last]` on disk. It does, for all
+15737.
 
-**Verbatim path matching.** Absolute paths silently produce a recall of zero — the
-output looks valid, but no file ever matches. Normalising every path relative to
-the project root fixed it, and a validation script now asserts that every emitted
-path starts with `data/raw/`.
+**Verbatim path matching.** Absolute paths give you a recall of zero while your
+output still looks perfectly valid. That's a nasty failure mode — nothing errors,
+you just score nothing. Normalising every path relative to the project root fixed
+it.
 
-**Linters crawling the corpus.** The subject mandates `flake8 .` and `mypy .`.
-Pointed at the repository root, mypy walked into `data/raw/vllm-0.10.1/` and aborted
-on duplicate `utils` modules; flake8 would have linted 2 000 files of someone
-else's code. The fix was configuration, not command changes: exclusions in
-`.flake8` and `mypy.ini` keep the Makefile commands word-for-word identical to the
-subject while skipping the corpus.
+**Linters eating the corpus.** The subject mandates `flake8 .` and `mypy .`.
+Pointed at the repo root, mypy walked into `data/raw/vllm-0.10.1/`, found two files
+both named `utils.py`, and refused to continue. flake8 would have linted two
+thousand files of someone else's code. The fix was configuration rather than
+changing the commands: exclusions in `.flake8` and `mypy.ini`, so the Makefile still
+matches the subject word for word.
 
-**A mypy error that was not a bug.** `self._model.to("cpu")` was rejected because
+**A mypy error that wasn't a bug.** `self._model.to("cpu")` got rejected because
 transformers decorates `.to()` with `functools.wraps`, and mypy loses track of
-`self` through the decorator. `typing.cast(Any, ...)` on the loaded model resolves
-it. This is a genuine type-checker limitation, not a runtime problem — worth
-understanding rather than silencing with a blanket ignore.
+`self` through the decorator — it decided the first argument should be a
+`PreTrainedModel`, not a string. `typing.cast(Any, ...)` on the loaded model sorts
+it out. Worth understanding rather than silencing with a blanket ignore.
 
-**Never crashing on bad input.** The CLI is probed with empty queries, whitespace
+**Disk space, twice.** First `uv sync` died extracting `nvidia-cublas` with "No
+space left on device". Then, after moving the uv cache, the Qwen download died at
+91% because the Hugging Face cache was still in my home directory. Both came down
+to the same thing: several gigabytes of data and a small quota. CPU-only torch plus
+`setup_caches.sh` fixed it properly. `/goinfre` being machine-local also means
+re-running the script every time I moved to a different lab machine, which caught
+me out more than once.
+
+**Never crashing on bad input.** The CLI gets probed with empty queries, whitespace
 queries, nonsense strings, `k=0`, negative `k`, missing files, malformed JSON, an
-existing directory passed as an output path, and unwritable paths. Every case
-prints a clear `ERROR:` or `WARNING:` and exits cleanly. File writes are wrapped in
-`try/except OSError`, which covers permission errors, is-a-directory errors and a
-full disk in one clause.
+existing directory passed as an output path, and unwritable paths. All of them
+print a clear message and exit cleanly. File writes are wrapped in
+`try/except OSError`, which covers permission errors, is-a-directory and a full
+disk in one clause.
 
-**CPU generation cost.** Roughly 20 seconds per answer, so 100 questions take about
-36 minutes. There is no time limit on generation in the subject, but it makes live
-demonstration impractical; the single-query `answer` command is the sensible demo.
-
-**Model limits.** A 0.6B model sometimes answers with a bare identifier instead of
-a sentence. Improving the prompt helped less than improving retrieval, which
-reinforced the project's central lesson: in RAG, finding the right evidence
-matters more than the phrasing that follows.
-
----
+**CPU generation is slow.** About 20 seconds per answer. There's no time limit on
+generation in the subject, but it makes a live demo of `answer_dataset` impractical.
+I demo the single-question command instead.
 
 ## Resources
 
 ### References
 
-- [TF-IDF — scikit-learn `TfidfVectorizer`](https://scikit-learn.org/stable/modules/generated/sklearn.feature_extraction.text.TfidfVectorizer.html)
-- [Text feature extraction — scikit-learn user guide](https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction)
+- [scikit-learn `TfidfVectorizer`](https://scikit-learn.org/stable/modules/generated/sklearn.feature_extraction.text.TfidfVectorizer.html)
+- [scikit-learn text feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction)
 - [Python `ast` module](https://docs.python.org/3/library/ast.html)
-- [Pydantic documentation](https://docs.pydantic.dev/latest/)
+- [Pydantic](https://docs.pydantic.dev/latest/)
 - [Python Fire](https://github.com/google/python-fire)
 - [tqdm](https://tqdm.github.io/)
 - [Qwen/Qwen3-0.6B model card](https://huggingface.co/Qwen/Qwen3-0.6B)
-- [Hugging Face Transformers — generation](https://huggingface.co/docs/transformers/main/en/llm_tutorial)
-- [uv documentation](https://docs.astral.sh/uv/)
-- [Recall and precision in information retrieval](https://en.wikipedia.org/wiki/Precision_and_recall)
-- [vLLM documentation](https://docs.vllm.ai/) — the indexed corpus
+- [Transformers generation guide](https://huggingface.co/docs/transformers/main/en/llm_tutorial)
+- [uv](https://docs.astral.sh/uv/)
+- [Precision and recall](https://en.wikipedia.org/wiki/Precision_and_recall)
+- [vLLM docs](https://docs.vllm.ai/) — the corpus being indexed
 
 ### How AI was used
 
-AI assistance (Claude) was used as a development tool, in line with the subject's
-AI instructions. Specifically:
+AI (Claude) was used as a development tool, following the subject's AI chapter.
+Concretely:
 
-| Task | What AI did |
-|---|---|
-| Initial implementation | Produced a first working version of all modules. |
-| Refactoring | Rewrote that version into simpler, commented code: nested comprehensions became explicit loops, duplicated save logic was consolidated, the index load was hoisted out of per-question loops. |
-| Debugging | Diagnosed the `transformers`/mypy `cast` issue and the linter-crawling-the-corpus problem. |
-| Test planning | Drafted the pre-submission checklist of commands and edge cases. |
-| Documentation | Helped structure and draft this README. |
+- **First implementation.** An AI agent produced the initial working version of
+  every module.
+- **Refactoring.** I had it rewrite that version into something I could read:
+  nested comprehensions became explicit loops, duplicated save logic collapsed into
+  one helper, the index load moved out of the per-question loop.
+- **Debugging.** It diagnosed the transformers/mypy `cast` problem and the
+  linters-crawling-the-corpus problem.
+- **Explaining.** Most of the work was going through the code line by line —
+  what a dataclass is, why Pydantic validates, what the dot product actually
+  computes, why `argsort` returns positions. I traced the search on a tiny
+  two-chunk example until I could predict the output myself.
+- **Test planning.** It drafted the pre-submission checklist of commands and edge
+  cases.
+- **This README.** It helped structure and draft the text.
 
-The review process mattered more than the generation. Every module was walked
-through line by line, and the retrieval algorithm was traced by hand on a small
-worked example — chunks as rows, the question as a row, the dot product as
-"multiply and add", `argsort` returning positions rather than scores — until each
-step could be explained without reference to the code.
+The decisions that changed the code were mine. I removed chunk overlap because the
+complexity wasn't buying measurable recall. I removed `lint-strict` because it only
+reported missing third-party stubs. I merged `helpers.py` into `search.py` because
+a separate file for one function wasn't earning its place. And I kept the retrieval
+maths untouched through the whole refactor, because it already passed and I wasn't
+going to risk that for elegance.
 
-Two decisions came out of that review rather than out of the AI: **removing chunk
-overlap**, because the added complexity was not justified by the measured recall,
-and **keeping the retrieval maths unchanged** during refactoring, since it already
-met both thresholds and altering it would have risked a passing result for no
-benefit.
-
-All numbers in this README were produced by running the commands above, and the
-recall figures were cross-checked against the provided `moulinette`. The built-in
-`evaluate` command reproduces them exactly, which is the strongest available
-evidence that the metric is understood rather than copied.
-
----
+Every number here came from running the commands in this README. The recall figures
+were checked against the provided `moulinette`, and my own `evaluate` reproduces
+them — which is the part I'd point to if asked whether I understand the metric.
 
 ## Make targets
 
-| Target | Action |
+| Target | What it does |
 |---|---|
 | `make install` | `uv sync` |
 | `make run` | `uv run python -m src $(ARGS)` |
-| `make debug` | Run the CLI under `pdb` |
+| `make debug` | runs the CLI under `pdb` |
 | `make lint` | `flake8 .` and `mypy .` with the required flags |
-| `make clean` | Remove caches and generated output |
+| `make clean` | removes caches and generated output |

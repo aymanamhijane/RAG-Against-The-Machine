@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.py[cod]
+setup_caches.sh
 .mypy_cache/
 .pytest_cache/
 data/
